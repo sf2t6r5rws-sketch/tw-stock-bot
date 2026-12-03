@@ -32,6 +32,8 @@ TZ = ZoneInfo("Asia/Taipei")
 
 TWSE_DAY_ALL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
 TWSE_PE_ALL = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
+TWSE_DAY_RWD = "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY_ALL?response=json"
+LAST_RUN_HOUR = 21   # 台灣時間這個整點之後的執行，視為當天最後一次
 TPEX_DAY_ALL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
 TPEX_PE_ALL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
 
@@ -193,13 +195,66 @@ def load_history(tickers: dict[str, str], period: str = "9mo") -> dict[str, pd.D
         for sym in part:
             try:
                 sub = data[sym] if isinstance(data.columns, pd.MultiIndex) else data
-                sub = sub[["Close", "Volume"]].dropna()
+                cols = [c for c in ("Close", "Volume", "High", "Low") if c in sub.columns]
+                sub = sub[cols].dropna(subset=["Close"])
                 if len(sub) > 0:
                     out[symbols[sym]] = sub
             except Exception:  # noqa: BLE001
                 continue
         time.sleep(1)
     return out
+
+
+US_CACHE: dict[str, float] = {}
+
+
+def us_quote(symbol: str) -> float | None:
+    """美股收盤價（美元），或 TWD=X 匯率"""
+    if symbol in US_CACHE:
+        return US_CACHE[symbol]
+    try:
+        import yfinance as yf
+        d = yf.download(symbol, period="10d", interval="1d", auto_adjust=False, progress=False)
+        c = d["Close"]
+        if isinstance(c, pd.DataFrame):
+            c = c.iloc[:, 0]
+        c = c.dropna()
+        val = float(c.iloc[-1]) if len(c) else None
+    except Exception:  # noqa: BLE001
+        val = None
+    US_CACHE[symbol] = val
+    return val
+
+
+def load_twse_today() -> tuple[date | None, pd.DataFrame]:
+    """證交所網站版的全部上市收盤（通常收盤後就更新，比 OpenAPI 快）"""
+    try:
+        j = fetch_json(TWSE_DAY_RWD, tries=2)
+        if str(j.get("stat", "")).upper() != "OK":
+            return None, pd.DataFrame()
+        d = datetime.strptime(str(j["date"]), "%Y%m%d").date()
+        fields = [str(f) for f in j.get("fields", [])]
+        ic, iclose, ivol = fields.index("證券代號"), fields.index("收盤價"), fields.index("成交股數")
+        rows = [{"code": str(r[ic]).strip(), "close": to_float(r[iclose]), "volume": to_float(r[ivol])}
+                for r in j.get("data", [])]
+        return d, pd.DataFrame(rows).set_index("code")
+    except Exception as e:  # noqa: BLE001
+        print(f"證交所當日資料抓取失敗：{e}")
+        return None, pd.DataFrame()
+
+
+def yahoo_trade_date() -> date | None:
+    """用加權指數在 Yahoo 的最新一根日 K 判斷最新交易日（失敗會重試）"""
+    import yfinance as yf
+    for i in range(3):
+        try:
+            d = yf.download("^TWII", period="10d", interval="1d", progress=False, auto_adjust=False)
+            if len(d):
+                return pd.Timestamp(d.index[-1]).date()
+        except Exception as e:  # noqa: BLE001
+            print(f"Yahoo 交易日資料抓取失敗（第 {i + 1} 次）：{e}")
+        time.sleep(10 * (i + 1))
+    return None
 
 
 # ---------------------------------------------------------------- 狀態
@@ -241,7 +296,8 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
     lines: list[str] = []
 
     # 缺價格的持股改用歷史股價補
-    missing = {str(h["code"]): "TW" for h in holdings if str(h["code"]) not in market.index}
+    missing = {str(h["code"]): "TW" for h in holdings
+               if str(h["code"]) not in market.index and str(h.get("market", "")).upper() != "US"}
     extra_hist = {}
     if missing:
         extra_hist = load_history({c: "TW" for c in missing}, period="1mo")
@@ -255,7 +311,18 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
         shares = float(h.get("shares", 0) or 0)
         cost = float(h.get("cost", 0) or 0)
         kind = str(h.get("type", "core")).lower()
-        if code in market.index and not math.isnan(market.at[code, "close"]):
+        is_us = str(h.get("market", "")).upper() == "US"
+        fx = 1.0
+        if is_us:
+            # 美股：成本與股價用美元，市值換成台幣
+            fx = us_quote("TWD=X") or float(h.get("fx_fallback", 32) or 32)
+            usd = us_quote(code)
+            if usd is None:
+                WARNINGS.append(f"找不到 {code} 的美股收盤價，暫以成本計算")
+                usd = cost
+            price = usd
+            name = h.get("name") or code
+        elif code in market.index and not math.isnan(market.at[code, "close"]):
             price = float(market.at[code, "close"])
             name = h.get("name") or market.at[code, "name"]
         elif code in extra_hist:
@@ -268,12 +335,14 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
         plan_cost = float(h.get("plan_cost") or cost)  # 納入計畫時的價格；計畫規則用它計算
         items.append({
             "code": code, "name": name, "shares": shares, "cost": cost, "type": kind,
-            "price": price, "mv": shares * price, "cost_total": shares * plan_cost,
+            "price": price, "mv": shares * price * fx, "cost_total": shares * plan_cost * fx,
             "stop_loss": h.get("stop_loss"), "target": h.get("target"),
+            "plan_cost": plan_cost, "group": h.get("group"), "us": is_us,
         })
 
     total = sum(i["mv"] for i in items) + cash
-    core_mv = sum(i["mv"] for i in items if i["type"] != "active")
+    core_mv = sum(i["mv"] for i in items if i["type"] == "core")
+    defense_mv = sum(i["mv"] for i in items if i["type"] == "defense")
     active_mv = sum(i["mv"] for i in items if i["type"] == "active")
     active_cost = sum(i["cost_total"] for i in items if i["type"] == "active")
 
@@ -282,8 +351,9 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
     for i in items:
         gain = (i["price"] / i["cost"] - 1) * 100 if i["cost"] else math.nan
         weight = i["mv"] / total * 100 if total else 0
-        tag = "主動" if i["type"] == "active" else "核心"
-        lines.append(f"{i['code']} {i['name']}（{tag}）收 {num(i['price'])}，損益 {pct(gain)}，佔 {weight:.1f}%")
+        tag = {"active": "主動", "defense": "防禦"}.get(i["type"], "核心")
+        unit = " 美元" if i["us"] else ""
+        lines.append(f"{i['code']} {i['name']}（{tag}）收 {num(i['price'])}{unit}，損益 {pct(gain)}，佔 {weight:.1f}%")
         if i["stop_loss"] is not None and i["price"] <= float(i["stop_loss"]):
             alerts.append(f"🚨 {i['code']} {i['name']} 收 {num(i['price'])}，已跌破停損價 {num(float(i['stop_loss']))}")
         if i["target"] is not None and i["price"] >= float(i["target"]):
@@ -295,6 +365,7 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
     active_pct = active_mv / total * 100 if total else 0
     core_pct = core_mv / total * 100 if total else 0
     cash_pct = cash / total * 100 if total else 0
+    defense_pct = defense_mv / total * 100 if total else 0
     active_max = float(rules.get("active_max_pct", 20))
     if active_pct > active_max:
         alerts.append(f"⚠️ 主動部位佔 {active_pct:.1f}%，超過上限 {active_max:.0f}%，暫停新開倉")
@@ -317,7 +388,9 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
         k = flow_key(f)
         fd = f.get("date")
         fd = fd if isinstance(fd, date) else roc_to_date(fd)
-        if k not in applied and fd is not None and fd <= trade_date:
+        # 用「今天」判斷：資金進出記錄的日期可能比最新交易資料還新（例如假日或盤前記帳）
+        cutoff = max(trade_date, datetime.now(TZ).date())
+        if k not in applied and fd is not None and fd <= cutoff:
             pending += float(f.get("amount", 0) or 0)
             applied.add(k)
 
@@ -371,13 +444,143 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
     summary = [
         f"總值 {money(total)} 元（現金 {money(cash)}）",
         f"淨值 {nav:.2f}，距高點回撤 {dd:.1f}%（警戒 {l1:.0f}% / {l2:.0f}%）",
-        f"核心 {core_pct:.0f}%｜主動 {active_pct:.0f}%｜現金 {cash_pct:.0f}%",
+        f"核心 {core_pct:.0f}%｜防禦 {defense_pct:.0f}%｜主動 {active_pct:.0f}%｜現金 {cash_pct:.0f}%",
     ]
     if active_cost:
         summary.append(f"主動部位（自納入計畫起）{pct(active_gain)}")
 
     return {"alerts": alerts, "summary": summary, "lines": lines, "state": new_state,
-            "held": {i["code"] for i in items}}
+            "held": {i["code"] for i in items}, "items": items, "total": total}
+
+
+# ---------------------------------------------------------------- 核心配置（計畫書第二章）
+
+GROUP_NAMES = {"tw_large": "台股大盤", "us_large": "美股大盤", "financial": "金融",
+               "bond": "短天期美債", "cash": "現金", "active": "主動"}
+
+
+def check_allocation(cfg: dict, port: dict, trade_date: date) -> dict:
+    al = cfg.get("allocation") or {}
+    targets = al.get("targets") or {}
+    if not targets:
+        return {"alerts": [], "lines": []}
+    total = port["total"]
+    cash = float(cfg.get("cash", 0) or 0)
+    band = float(al.get("core_band_pct", 10))
+    start = al.get("rebalance_from")
+    start = start if isinstance(start, date) else (date.fromisoformat(str(start)) if start else None)
+
+    mv: dict[str, float] = {}
+    for i in port["items"]:
+        g = "active" if i["type"] == "active" else (i.get("group") or "other")
+        mv[g] = mv.get(g, 0) + i["mv"]
+    mv["cash"] = mv.get("cash", 0) + cash
+
+    lines = []
+    core_groups = [g for g in targets if g not in ("bond", "cash", "active")]
+    core_target = sum(float(targets[g]) for g in core_groups)
+    core_now = sum(mv.get(g, 0) for g in core_groups)
+    goal = total * core_target / 100
+    lines.append(f"核心建置進度 {money(core_now)} / {money(goal)} 元（{core_now / goal * 100 if goal else 0:.0f}%）")
+    for g, t in targets.items():
+        now = mv.get(g, 0) / total * 100 if total else 0
+        lines.append(f"{GROUP_NAMES.get(g, g)}：{now:.1f}%（目標 {'≤ ' if g == 'active' else ''}{float(t):g}%）")
+
+    alerts = []
+    # 賣出/停扣條件：核心內部比例偏離目標超過 band 個百分點（建置期結束後才檢查）
+    if core_now > 0 and core_target > 0:
+        inner = []
+        for g in core_groups:
+            share = mv.get(g, 0) / core_now * 100
+            want = float(targets[g]) / core_target * 100
+            inner.append(f"{GROUP_NAMES.get(g, g)} {share:.0f}%（目標 {want:.0f}%）")
+            if start and trade_date >= start and abs(share - want) > band:
+                act = "停扣或賣出多出部分" if share > want else "加碼補足"
+                alerts.append(f"⚖️ 核心中 {GROUP_NAMES.get(g, g)} 佔 {share:.0f}%，偏離目標 {want:.0f}% 超過 {band:g} 個百分點：{act}")
+        lines.append("核心內部：" + "｜".join(inner))
+        if start and trade_date < start:
+            lines.append(f"（建置期中，{start.isoformat()} 起才檢查偏離）")
+    return {"alerts": alerts, "lines": lines}
+
+
+# ---------------------------------------------------------------- 停損檢查（計畫書第五章四步驟）
+
+def check_stops(cfg: dict, port: dict, market: pd.DataFrame) -> dict:
+    """1. 停損虧損 ≤ 總資產 risk%  2. 停損距離 ≥ 日波動 × k  3. 停損在近期低點下方
+    4. 1 與 2 衝突時減少股數，不把停損拉近"""
+    rules = cfg.get("rules", {}) or {}
+    risk_pct = float(rules.get("stop_risk_pct", 1))
+    k = float(rules.get("stop_vol_multiple", 2))
+    buf = float(rules.get("stop_low_buffer_pct", 1)) / 100
+    look = int(rules.get("stop_lookback_days", 20))
+
+    actives = [i for i in port["items"] if i["type"] == "active"]
+    if not actives:
+        return {"alerts": [], "lines": []}
+    total = port["total"]
+    budget = total * risk_pct / 100
+    hist = get_history({i["code"]: (market.at[i["code"], "market"] if i["code"] in market.index else "TW")
+                        for i in actives})
+
+    alerts: list[str] = []
+    lines = [f"風險預算：總資產 {risk_pct:g}% ＝ {money(budget)} 元｜停損距離至少日波動 × {k:g}"]
+    for i in actives:
+        label = f"{i['code']} {i['name']}"
+        h = hist.get(i["code"])
+        vol = low = None
+        if h is not None and len(h) > look:
+            h = h.tail(look + 1)
+            prev = h["Close"].shift(1)
+            if {"High", "Low"} <= set(h.columns):
+                hi = pd.concat([h["High"], prev], axis=1).max(axis=1)
+                lo = pd.concat([h["Low"], prev], axis=1).min(axis=1)
+                tr = ((hi - lo) / prev).dropna()
+                low = float(h["Low"].tail(look).min())
+            else:
+                tr = (h["Close"].pct_change().abs()).dropna()
+                low = float(h["Close"].tail(look).min())
+            vol = float(tr.mean()) if len(tr) else None
+
+        base = i["plan_cost"] or i["cost"]
+        vol_stop = base * (1 - k * vol) if vol else None
+        low_stop = low * (1 - buf) if low else None
+        cands = [x for x in (vol_stop, low_stop) if x]
+        suggest = min(cands) if cands else None
+
+        set_stop = float(i["stop_loss"]) if i["stop_loss"] is not None else None
+        stop = set_stop if set_stop is not None else suggest
+        vol_txt = f"日波動約 {vol*100:.1f}%" if vol else "日波動無資料"
+        low_txt = f"{look} 日低點 {num(low)}" if low else "近期低點無資料"
+
+        if stop is None:
+            lines.append(f"{label}：資料不足，無法計算停損")
+            continue
+
+        per_share = i["cost"] - stop
+        loss = per_share * i["shares"]
+        loss_pct = loss / total * 100 if total else 0
+        max_sh = int(budget // per_share) if per_share > 0 else None
+        ok = loss <= budget
+
+        if set_stop is None:
+            head = f"{label}：停損未設定，建議 {num(suggest)}"
+            alerts.append(f"⚠️ {label} 尚未設定停損：依規則建議 {num(suggest)}（{vol_txt}、{low_txt}），決定後填入 config.yaml")
+        else:
+            head = f"{label}：停損 {num(set_stop)}" + (f"（規則建議 {num(suggest)}）" if suggest else "")
+        lines.append(f"{head}｜觸停損虧 {money(loss)} 元（{loss_pct:.2f}%）{'✅' if ok else '❌'}")
+        lines.append(f"　{vol_txt}｜{low_txt}｜預算內最多 {max_sh if max_sh is not None else '—'} 股（持有 {i['shares']:g}）")
+
+        if not ok and max_sh is not None:
+            alerts.append(f"⚠️ {label} 觸停損會虧 {money(loss)} 元，超過風險預算 {money(budget)}：減到 {max_sh} 股以下，不要把停損拉近")
+        if set_stop is not None:
+            notes = []
+            if vol_stop and set_stop > vol_stop:
+                notes.append(f"距離小於 {k:g} 倍日波動（至少要在 {num(vol_stop)} 以下）")
+            if low and set_stop >= low:
+                notes.append(f"沒有在近期低點 {num(low)} 下方")
+            if notes:
+                lines.append("　提醒：停損" + "、".join(notes) + "，容易被正常波動洗出場")
+    return {"alerts": alerts, "lines": lines}
 
 
 # ---------------------------------------------------------------- 觀察清單
@@ -466,7 +669,8 @@ def scan_market(cfg: dict, market: pd.DataFrame, held: set[str]) -> dict:
             last_ma20, last_ma60 = float(ma20.iloc[-1]), float(ma60.iloc[-1])
             prev_ma60 = float(ma60.iloc[-21])
             avg_vol = float(h["Volume"].tail(20).mean()) / 1000
-            px = float(r["close"])
+            px = float(close.iloc[-1])          # 最新收盤（Yahoo 比證交所開放資料更新得快）
+            info["close"] = px
             if sc.get("above_ma60") and px <= last_ma60:
                 continue
             funnel["ma60"] += 1
@@ -517,7 +721,7 @@ def scan_dip(cfg: dict, market: pd.DataFrame, held: set[str]) -> dict | None:
             continue
         funnel["history"] += 1
         close = h["Close"].astype(float)
-        px = float(r["close"])
+        px = float(close.iloc[-1])
         last60 = close.tail(60)
         high60 = float(last60.max())
         drop = (1 - px / high60) * 100
@@ -548,11 +752,11 @@ def scan_dip(cfg: dict, market: pd.DataFrame, held: set[str]) -> dict | None:
 # ---------------------------------------------------------------- 訊息
 
 def build_message(trade_date: date, port: dict, watch: list[str], scan: dict | None,
-                  dip: dict | None = None) -> str:
+                  dip: dict | None = None, stops: dict | None = None, alloc: dict | None = None) -> str:
     out = [f"📊 盤後日報 {trade_date.isoformat()}", ""]
 
     out.append("【需要處理】")
-    todo = port["alerts"] + watch
+    todo = port["alerts"] + (stops["alerts"] if stops else []) + (alloc["alerts"] if alloc else []) + watch
     out += todo if todo else ["今天沒有觸發任何規則"]
     out.append("")
 
@@ -563,6 +767,16 @@ def build_message(trade_date: date, port: dict, watch: list[str], scan: dict | N
     if port["lines"]:
         out.append("【持股】")
         out += port["lines"]
+        out.append("")
+
+    if alloc and alloc["lines"]:
+        out.append("【資產配置】")
+        out += alloc["lines"]
+        out.append("")
+
+    if stops and stops["lines"]:
+        out.append("【停損檢查】")
+        out += stops["lines"]
         out.append("")
 
     if scan is not None:
@@ -627,10 +841,17 @@ def send_telegram(text: str) -> None:
 
 # ---------------------------------------------------------------- 主程式
 
-def main() -> None:
+def run() -> None:
     cfg = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
     force = os.environ.get("FORCE_RUN", "").lower() in ("1", "true", "yes")
-    today = datetime.now(TZ).date()
+    now = datetime.now(TZ)
+    today = now.date()
+    last_run = now.hour >= LAST_RUN_HOUR
+
+    state = load_state()
+    if not force and state.get("last_sent") == today.isoformat():
+        print(f"今天（{today}）的日報已經送過，不重複發送。")
+        return
 
     try:
         market = load_market(bool((cfg.get("scan") or {}).get("include_otc", True)))
@@ -641,27 +862,82 @@ def main() -> None:
         sys.exit(1)
 
     dates = market["date"].dropna()
-    trade_date = max(dates) if len(dates) else today
-    if trade_date != today and not force:
-        print(f"今天（{today}）沒有新的交易資料（最新為 {trade_date}），可能是休市，不發送。")
-        return
-    pe_dates = market["pe_date"].dropna()
-    if len(pe_dates) and max(pe_dates) != trade_date:
-        WARNINGS.append(f"本益比資料日期為 {max(pe_dates)}，還沒更新到今天")
+    api_date = max(dates) if len(dates) else None
 
-    state = load_state()
+    # 證交所網站版當日收盤：比 OpenAPI 早更新，直接覆蓋上市股票的收盤價與成交量
+    rwd_date, rwd = load_twse_today()
+    if rwd_date and (api_date is None or rwd_date > api_date) and len(rwd):
+        idx = market.index.intersection(rwd.index)
+        idx = [c for c in idx if market.at[c, "market"] == "TW"]
+        market.loc[idx, "close"] = rwd.loc[idx, "close"].values
+        market.loc[idx, "volume"] = rwd.loc[idx, "volume"].values
+        market.loc[idx, "date"] = rwd_date
+
+    y_date = yahoo_trade_date()
+    candidates = [d for d in (api_date, rwd_date, y_date) if d]
+    trade_date = max(candidates) if candidates else today
+    if trade_date != today and not force:
+        msg = f"今天（{today}）還沒有新的收盤資料（最新為 {trade_date}）。"
+        if last_run and state.get("no_data_notice") != today.isoformat():
+            send_telegram(f"ℹ️ {msg}\n可能是休市日；若今天有開盤，代表資料來源異常，可到 GitHub Actions 手動重跑。")
+            state["no_data_notice"] = today.isoformat()
+            save_state(state)
+        print(msg + ("已通知。" if last_run else "稍後的排程會再試一次。"))
+        return
+
+    if api_date is None or trade_date > max(d for d in (api_date, rwd_date) if d):
+        # 證交所資料還沒更新：持股與觀察清單的股價改用 Yahoo 當日收盤
+        codes = [str(h["code"]).strip() for h in (cfg.get("holdings") or [])
+                 if str(h.get("market", "")).upper() != "US"]
+        codes += [str(w.get("code", "")).strip() for w in (cfg.get("watchlist") or [])]
+        codes = [c for c in codes if c]
+        hist = get_history({c: (market.at[c, "market"] if c in market.index else "TW") for c in codes})
+        for c, h in hist.items():
+            if c in market.index and len(h) and pd.Timestamp(h.index[-1]).date() == trade_date:
+                market.at[c, "close"] = float(h["Close"].iloc[-1])
+        WARNINGS.append(f"證交所開放資料尚未更新到今天：股價改用 Yahoo 當日收盤；本益比、殖利率與初選成交量為 {api_date} 的資料")
+    else:
+        pe_dates = market["pe_date"].dropna()
+        if len(pe_dates) and max(pe_dates) != trade_date:
+            WARNINGS.append(f"本益比資料日期為 {max(pe_dates)}，還沒更新到今天")
+
     port = check_portfolio(cfg, market, trade_date, state)
+    try:
+        stops = check_stops(cfg, port, market)
+    except Exception as e:  # noqa: BLE001
+        WARNINGS.append(f"停損檢查失敗：{e}")
+        stops = None
+    try:
+        alloc = check_allocation(cfg, port, trade_date)
+    except Exception as e:  # noqa: BLE001
+        WARNINGS.append(f"配置檢查失敗：{e}")
+        alloc = None
     watch = check_watchlist(cfg, market)
     scan = scan_market(cfg, market, port["held"]) if (cfg.get("scan") or {}).get("enabled", True) else None
     dip = scan_dip(cfg, market, port["held"])
 
-    text = build_message(trade_date, port, watch, scan, dip)
+    text = build_message(trade_date, port, watch, scan, dip, stops, alloc)
     print(text)
 
     REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     REPORT_PATH.write_text(text + "\n", encoding="utf-8")
-    save_state(port["state"])
     send_telegram(text)
+    port["state"]["last_sent"] = today.isoformat()
+    save_state(port["state"])
+
+
+def main() -> None:
+    try:
+        run()
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        try:
+            send_telegram(f"⚠️ 盤後分析程式出錯，今天的日報沒有產生。\n錯誤：{type(e).__name__}: {e}\n請到 GitHub Actions 看紀錄，或把這則訊息傳給 Claude。")
+        finally:
+            sys.exit(1)
 
 
 if __name__ == "__main__":
