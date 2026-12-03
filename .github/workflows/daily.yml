@@ -2,7 +2,9 @@ name: 每日盤後分析
 
 on:
   schedule:
-    - cron: "0 11 * * 1-5"   # 週一到週五 台灣時間 19:00（GitHub 可能延遲幾分鐘到一小時）
+    # GitHub 排程常會延遲、偶爾會漏跑，所以一天排兩次；先成功的那次發送，後面那次自動跳過
+    - cron: "17 10 * * 1-5"   # 週一到週五 台灣時間約 18:17
+    - cron: "47 13 * * 1-5"   # 週一到週五 台灣時間約 21:47（補跑；仍沒有資料就通知你）
   workflow_dispatch:          # 可在 Actions 頁面手動執行
     inputs:
       force:
@@ -12,6 +14,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: daily-report
+  cancel-in-progress: false
 
 jobs:
   run:
@@ -41,4 +47,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add state reports
           git diff --cached --quiet || git commit -m "盤後紀錄 $(TZ=Asia/Taipei date +%F)"
+          git pull --rebase --autostash || true
           git push
