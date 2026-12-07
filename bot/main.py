@@ -297,7 +297,8 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
 
     # 缺價格的持股改用歷史股價補
     missing = {str(h["code"]): "TW" for h in holdings
-               if str(h["code"]) not in market.index and str(h.get("market", "")).upper() != "US"}
+               if str(h["code"]) not in market.index and str(h.get("market", "")).upper() != "US"
+               and float(h.get("shares", 0) or 0) > 0}
     extra_hist = {}
     if missing:
         extra_hist = load_history({c: "TW" for c in missing}, period="1mo")
@@ -318,7 +319,8 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
             fx = us_quote("TWD=X") or float(h.get("fx_fallback", 32) or 32)
             usd = us_quote(code)
             if usd is None:
-                WARNINGS.append(f"找不到 {code} 的美股收盤價，暫以成本計算")
+                if shares > 0:
+                    WARNINGS.append(f"找不到 {code} 的美股收盤價，暫以成本計算")
                 usd = cost
             price = usd
             name = h.get("name") or code
@@ -329,7 +331,8 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
             price = float(extra_hist[code]["Close"].iloc[-1])
             name = h.get("name") or code
         else:
-            WARNINGS.append(f"找不到 {code} 的收盤價，暫以成本計算")
+            if shares > 0:
+                WARNINGS.append(f"找不到 {code} 的收盤價，暫以成本計算")
             price = cost
             name = h.get("name") or code
         plan_cost = float(h.get("plan_cost") or cost)  # 納入計畫時的價格；計畫規則用它計算
@@ -353,6 +356,9 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
         weight = i["mv"] / total * 100 if total else 0
         tag = {"active": "主動", "defense": "防禦"}.get(i["type"], "核心")
         unit = " 美元" if i["us"] else ""
+        if i["shares"] <= 0:
+            lines.append(f"{i['code']} {i['name']}（{tag}）尚未買進")
+            continue
         lines.append(f"{i['code']} {i['name']}（{tag}）收 {num(i['price'])}{unit}，損益 {pct(gain)}，佔 {weight:.1f}%")
         if i["stop_loss"] is not None and i["price"] <= float(i["stop_loss"]):
             alerts.append(f"🚨 {i['code']} {i['name']} 收 {num(i['price'])}，已跌破停損價 {num(float(i['stop_loss']))}")
