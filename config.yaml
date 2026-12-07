@@ -12,23 +12,34 @@ holdings:              # 目前持股；新買進就照同樣格式往下加
     name: 台積電
     shares: 3          # 股數（1 張 = 1000 股，零股就填實際股數）
     cost: 2221         # 每股平均成本（含手續費）
-    type: core         # core = 核心、defense = 防禦（債券 ETF）、active = 主動
-    group: tw_large    # 配置分組：tw_large 台股大盤／us_large 美股大盤／financial 金融／bond 短天期美債
+    type: active       # core = 核心、defense = 防禦（債券 ETF）、active = 主動
+    # 2026-12-03 改列主動部位
+    stop_loss: 1950    # 停損四步驟：11/20 低點 1,970 下方 1% ≈ 1,950；觸停損虧約 813 元（總資產 0.76%）
+    # 持有理由：先進製程良率領先，短期難被追上；AI 與高效能運算需求帶動先進製程成長；與 Sony 影像感測器合作為加分項
+    # 我錯了的條件：出現可直接取代的技術，或主要客戶把旗艦晶片轉給其他代工廠／單季營收年增率轉負，或毛利率連兩季下滑
+    # 下次檢查：每月 10 日前後看月營收；每季法說會
 
   - code: "0050"
     name: 元大台灣50
     shares: 22         # 定期定額，每次扣款後更新股數與均價
     cost: 98.41
     type: core
-    group: tw_large
+    group: tw_large    # 配置分組：tw_large 台股大盤／us_large 美股大盤／financial 金融／bond 短天期美債
 
   - code: "VOO"
     name: Vanguard S&P 500
     market: US         # 美股：股數可有小數，成本填美元成交均價
-    shares: 0          # 每月 5 日扣款後，照 App「累計股數」更新
+    shares: 0          # 每月 5 日定期定額約 USD 85；扣款後，照 App「累計股數」更新
     cost: 0            # App 的「成交均價」（美元）
     type: core
     group: us_large
+
+  - code: "00856B"
+    name: 永豐1-3年美公債
+    shares: 0          # 一次買進約 11,000 元；買進後填股數與均價
+    cost: 0
+    type: defense
+    group: bond
 
   - code: "2049"
     name: 上銀
@@ -85,7 +96,7 @@ rules:
 # ---------- 計畫書第二章：資產配置目標（佔總資產 %） ----------
 allocation:
   targets:
-    tw_large: 26       # 0050＋台積電
+    tw_large: 26       # 0050
     us_large: 26       # VOO
     financial: 13      # 金融股（標的待定）
     bond: 10           # 短天期美債 ETF
