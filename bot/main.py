@@ -15,7 +15,7 @@ import os
 import re
 import sys
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -34,6 +34,8 @@ TWSE_DAY_ALL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
 TWSE_PE_ALL = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
 TWSE_DAY_RWD = "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY_ALL?response=json"
 LAST_RUN_HOUR = 21   # 台灣時間這個整點之後的執行，視為當天最後一次
+MARKET_DONE = (14, 30)  # 台灣時間這之後才算「今天已收盤、資料完整」
+DATA_CUTOFF: date | None = None  # 收盤前執行時，只用到這一天（含）為止的資料，避免盤中價格混進日報
 TPEX_DAY_ALL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
 TPEX_PE_ALL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
 
@@ -197,6 +199,8 @@ def load_history(tickers: dict[str, str], period: str = "9mo") -> dict[str, pd.D
                 sub = data[sym] if isinstance(data.columns, pd.MultiIndex) else data
                 cols = [c for c in ("Close", "Volume", "High", "Low") if c in sub.columns]
                 sub = sub[cols].dropna(subset=["Close"])
+                if DATA_CUTOFF is not None:
+                    sub = sub[[pd.Timestamp(x).date() <= DATA_CUTOFF for x in sub.index]]
                 if len(sub) > 0:
                     out[symbols[sym]] = sub
             except Exception:  # noqa: BLE001
@@ -249,8 +253,11 @@ def yahoo_trade_date() -> date | None:
     for i in range(3):
         try:
             d = yf.download("^TWII", period="10d", interval="1d", progress=False, auto_adjust=False)
-            if len(d):
-                return pd.Timestamp(d.index[-1]).date()
+            days = [pd.Timestamp(x).date() for x in d.index]
+            if DATA_CUTOFF:
+                days = [x for x in days if x <= DATA_CUTOFF]
+            if days:
+                return days[-1]
         except Exception as e:  # noqa: BLE001
             print(f"Yahoo 交易日資料抓取失敗（第 {i + 1} 次）：{e}")
         time.sleep(10 * (i + 1))
@@ -511,7 +518,7 @@ def check_allocation(cfg: dict, port: dict, trade_date: date) -> dict:
 
 # ---------------------------------------------------------------- 停損檢查（計畫書第五章四步驟）
 
-def check_stops(cfg: dict, port: dict, market: pd.DataFrame) -> dict:
+def check_stops(cfg: dict, port: dict, market: pd.DataFrame, trade_date: date | None = None) -> dict:
     """1. 停損虧損 ≤ 總資產 risk%  2. 停損距離 ≥ 日波動 × k  3. 停損在近期低點下方
     4. 1 與 2 衝突時減少股數，不把停損拉近"""
     rules = cfg.get("rules", {}) or {}
@@ -519,6 +526,9 @@ def check_stops(cfg: dict, port: dict, market: pd.DataFrame) -> dict:
     k = float(rules.get("stop_vol_multiple", 2))
     buf = float(rules.get("stop_low_buffer_pct", 1)) / 100
     look = int(rules.get("stop_lookback_days", 20))
+    trail_day = int(rules.get("trail_check_weekday", 4))   # 0=週一 … 4=週五：每週檢查停損上移
+    trail_min = float(rules.get("trail_min_raise_pct", 1)) / 100
+    weekly = trade_date is not None and trade_date.weekday() == trail_day
 
     actives = [i for i in port["items"] if i["type"] == "active"]
     if not actives:
@@ -578,6 +588,14 @@ def check_stops(cfg: dict, port: dict, market: pd.DataFrame) -> dict:
 
         if not ok and max_sh is not None:
             alerts.append(f"⚠️ {label} 觸停損會虧 {money(loss)} 元，超過風險預算 {money(budget)}：減到 {max_sh} 股以下，不要把停損拉近")
+        # 每週檢查：停損只升不降（用現價重算，高於原停損才提醒）
+        if weekly and set_stop is not None and vol and low:
+            trail = min(i["price"] * (1 - k * vol), low * (1 - buf))
+            if trail > set_stop * (1 + trail_min):
+                lines.append(f"　📈 每週上移檢查：可上移至 {num(trail)}")
+                alerts.append(f"📈 {label} 停損可上移：{num(set_stop)} → {num(trail)}（只升不降；確認後更新 config 的 stop_loss）")
+            else:
+                lines.append("　每週上移檢查：維持原停損")
         if set_stop is not None:
             notes = []
             if vol_stop and set_stop > vol_stop:
@@ -850,12 +868,17 @@ def send_telegram(text: str) -> None:
 def run() -> None:
     cfg = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
     force = os.environ.get("FORCE_RUN", "").lower() in ("1", "true", "yes")
+    global DATA_CUTOFF
     now = datetime.now(TZ)
     today = now.date()
     last_run = now.hour >= LAST_RUN_HOUR
+    market_done = (now.hour, now.minute) >= MARKET_DONE
+    # 收盤前執行（例如 GitHub 排程嚴重延遲到隔天上午，或白天手動執行）：
+    # 不用今天的盤中價格，改做「最近一個完整交易日」的日報
+    DATA_CUTOFF = None if market_done else today - timedelta(days=1)
 
     state = load_state()
-    if not force and state.get("last_sent") == today.isoformat():
+    if not force and market_done and state.get("last_sent") == today.isoformat():
         print(f"今天（{today}）的日報已經送過，不重複發送。")
         return
 
@@ -872,6 +895,8 @@ def run() -> None:
 
     # 證交所網站版當日收盤：比 OpenAPI 早更新，直接覆蓋上市股票的收盤價與成交量
     rwd_date, rwd = load_twse_today()
+    if rwd_date and DATA_CUTOFF and rwd_date > DATA_CUTOFF:
+        rwd_date, rwd = None, pd.DataFrame()
     if rwd_date and (api_date is None or rwd_date > api_date) and len(rwd):
         idx = market.index.intersection(rwd.index)
         idx = [c for c in idx if market.at[c, "market"] == "TW"]
@@ -882,7 +907,10 @@ def run() -> None:
     y_date = yahoo_trade_date()
     candidates = [d for d in (api_date, rwd_date, y_date) if d]
     trade_date = max(candidates) if candidates else today
-    if trade_date != today and not force:
+    if not force and str(state.get("last_sent") or "") >= trade_date.isoformat():
+        print(f"{trade_date} 的日報已經送過（最後送出 {state.get('last_sent')}），不重複發送。")
+        return
+    if market_done and trade_date != today and not force:
         msg = f"今天（{today}）還沒有新的收盤資料（最新為 {trade_date}）。"
         if last_run and state.get("no_data_notice") != today.isoformat():
             send_telegram(f"ℹ️ {msg}\n可能是休市日；若今天有開盤，代表資料來源異常，可到 GitHub Actions 手動重跑。")
@@ -909,7 +937,7 @@ def run() -> None:
 
     port = check_portfolio(cfg, market, trade_date, state)
     try:
-        stops = check_stops(cfg, port, market)
+        stops = check_stops(cfg, port, market, trade_date)
     except Exception as e:  # noqa: BLE001
         WARNINGS.append(f"停損檢查失敗：{e}")
         stops = None
@@ -928,7 +956,7 @@ def run() -> None:
     REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     REPORT_PATH.write_text(text + "\n", encoding="utf-8")
     send_telegram(text)
-    port["state"]["last_sent"] = today.isoformat()
+    port["state"]["last_sent"] = trade_date.isoformat()
     save_state(port["state"])
 
 

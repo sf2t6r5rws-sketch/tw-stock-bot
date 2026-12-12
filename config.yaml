@@ -5,7 +5,7 @@
 
 # ---------- 一、我的帳戶（每次買賣、存入或提領後更新） ----------
 
-cash: 93336            # 投資專戶裡的現金（元）；12/03 買 0050 後 95502 − 2166
+cash: 90692            # 投資專戶裡的現金（元）；12/07 VOO 扣款 2,644 後（93,336 − 2,644）
 
 holdings:              # 目前持股；新買進就照同樣格式往下加
   - code: "2330"       # 股票代號，記得加引號
@@ -29,8 +29,8 @@ holdings:              # 目前持股；新買進就照同樣格式往下加
   - code: "VOO"
     name: Vanguard S&P 500
     market: US         # 美股：股數可有小數，成本填美元成交均價
-    shares: 0          # 每月 5 日定期定額約 USD 85；扣款後，照 App「累計股數」更新
-    cost: 0            # App 的「成交均價」（美元）
+    shares: 0.12004    # 每月 5 日定期定額約 USD 80；扣款後，照 App「累計股數」更新
+    cost: 667.27       # 美元均價（含手續費）：12/07 首筆 0.12004 股 @666.44，手續費 USD 0.1
     type: core
     group: us_large
 
@@ -92,13 +92,15 @@ rules:
   stop_vol_multiple: 2       # 停損距離至少是日波動的幾倍
   stop_low_buffer_pct: 1     # 停損放在近期低點下方多少 %
   stop_lookback_days: 20     # 日波動與近期低點看最近幾個交易日
+  trail_check_weekday: 4     # 每週哪天檢查停損上移（0=週一 … 4=週五）
+  trail_min_raise_pct: 1     # 新停損至少高於原停損幾 % 才提醒，避免小幅變動也通知
 
 # ---------- 計畫書第二章：資產配置目標（佔總資產 %） ----------
 allocation:
   targets:
     tw_large: 26       # 0050
     us_large: 26       # VOO
-    financial: 13      # 金融股（標的待定）
+    financial: 13      # 中信金
     bond: 10           # 短天期美債 ETF
     cash: 5
     active: 20         # 主動部位上限
