@@ -111,7 +111,7 @@ allocation:
 # 某個條件不想用，就在那一行最前面加 #
 
 scan:
-  enabled: true
+  enabled: false             # 2026-12-15 關閉：日報不再列 A 趨勢名單（改 true 可恢復）
   include_otc: true          # 是否包含上櫃股票
   include_etf: false         # 是否包含 ETF
   code_prefixes: []          # 只看某類股票，例如只看金融股填 ["28"]
@@ -139,7 +139,7 @@ scan:
 # 價格、成交量、ETF、類股等範圍沿用上面 scan 的設定
 
 scan_dip:
-  enabled: true
+  enabled: false               # 2026-12-15 關閉：日報不再列 B 跌深觀察名單（改 true 可恢復）
   yield_min: 5                 # 殖利率下限（%）
   pe_max: 12                   # 本益比上限
   pb_max: 1.5                  # 股價淨值比上限
