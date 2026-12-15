@@ -38,6 +38,12 @@ MARKET_DONE = (14, 30)  # 台灣時間這之後才算「今天已收盤、資料
 DATA_CUTOFF: date | None = None  # 收盤前執行時，只用到這一天（含）為止的資料，避免盤中價格混進日報
 TPEX_DAY_ALL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
 TPEX_PE_ALL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
+TWSE_MONTH_REV = "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"   # 上市公司每月營收
+TWSE_QTR_EPS = "https://openapi.twse.com.tw/v1/opendata/t187ap14_L"     # 上市公司每季 EPS
+TPEX_MONTH_REV = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"
+TPEX_QTR_EPS = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap14_O"
+# 財報公布期限（月, 日, 說明）
+REPORT_DEADLINES = [(3, 31, "去年第四季與全年財報"), (5, 15, "第一季財報"), (8, 14, "第二季財報"), (11, 14, "第三季財報")]
 
 WARNINGS: list[str] = []
 
@@ -607,6 +613,92 @@ def check_stops(cfg: dict, port: dict, market: pd.DataFrame, trade_date: date | 
     return {"alerts": alerts, "lines": lines}
 
 
+# ---------------------------------------------------------------- 營收與財報公布
+
+def _field(rec: dict, *parts: str):
+    """找欄位名稱同時包含所有關鍵字的值（欄位名稱偶有變動，用關鍵字比對比較穩）"""
+    for k, v in rec.items():
+        if all(p in str(k) for p in parts):
+            return v
+    return None
+
+
+def check_disclosures(cfg: dict, state: dict, today: date) -> dict:
+    """持股（含觀察清單）公布新的月營收或季財報時列出；並在財報期限前一週提醒"""
+    codes: dict[str, str] = {}
+    for h in cfg.get("holdings") or []:
+        if str(h.get("market", "")).upper() != "US" and float(h.get("shares", 0) or 0) > 0:
+            codes[str(h["code"]).strip()] = h.get("name") or ""
+    for w in cfg.get("watchlist") or []:
+        c = str(w.get("code", "")).strip()
+        if c:
+            codes.setdefault(c, "")
+    seen = dict(state.get("disclosures") or {})
+    lines: list[str] = []
+    alerts: list[str] = []
+    if not codes:
+        return {"lines": lines, "alerts": alerts, "seen": seen}
+
+    def rows(urls):
+        out = []
+        for u in urls:
+            try:
+                out += fetch_json(u, tries=2) or []
+            except Exception as e:  # noqa: BLE001
+                print(f"公告資料抓取失敗：{u}：{e}")
+        return out
+
+    # 月營收
+    for r in rows([TWSE_MONTH_REV, TPEX_MONTH_REV]):
+        code = str(_field(r, "公司代號") or "").strip()
+        if code not in codes:
+            continue
+        ym = str(_field(r, "資料年月") or "").strip()
+        if not ym or seen.get(f"rev:{code}") == ym:
+            continue
+        seen[f"rev:{code}"] = ym
+        name = codes[code] or str(_field(r, "公司名稱") or "")
+        rev = to_float(_field(r, "當月營收"))
+        mom = to_float(_field(r, "上月比較", "%"))
+        yoy = to_float(_field(r, "去年同月", "%"))
+        cum = to_float(_field(r, "前期比較", "%"))
+        month = int(ym[-2:]) if ym[-2:].isdigit() else ym
+        amount = f"{rev / 1e5:,.2f} 億" if not math.isnan(rev) else "-"   # 單位：千元
+        lines.append(f"📢 {code} {name} {month} 月營收 {amount}｜月增 {pct(mom)}｜年增 {pct(yoy)}｜今年累計 {pct(cum)}")
+        if not math.isnan(yoy) and yoy < 0:
+            alerts.append(f"⚠️ {code} {name} {month} 月營收比去年同月減少 {abs(yoy):.1f}%：對照「我錯了的條件」檢查")
+
+    # 季財報 EPS
+    for r in rows([TWSE_QTR_EPS, TPEX_QTR_EPS]):
+        code = str(_field(r, "公司代號") or "").strip()
+        if code not in codes:
+            continue
+        y, q = str(_field(r, "年度") or "").strip(), str(_field(r, "季別") or "").strip()
+        key = f"{y}Q{q}"
+        if not y or seen.get(f"eps:{code}") == key:
+            continue
+        seen[f"eps:{code}"] = key
+        name = codes[code] or str(_field(r, "公司名稱") or "")
+        eps = to_float(_field(r, "每股盈餘"))
+        yy = int(y) + 1911 if y.isdigit() and int(y) < 1911 else y
+        lines.append(f"📢 {code} {name} {yy} 年第 {q} 季財報公布：基本每股盈餘 {num(eps)} 元（年初至今累計）——記得看毛利率與營益率")
+
+    # 財報期限前一週提醒
+    for m, d, label in REPORT_DEADLINES:
+        try:
+            due = date(today.year, m, d)
+        except ValueError:
+            continue
+        left = (due - today).days
+        if 0 <= left <= 7 and seen.get("deadline") != due.isoformat():
+            seen["deadline"] = due.isoformat()
+            lines.append(f"🗓️ {due.month}/{due.day} 前公司要公布{label}：留意持股公告與法說會")
+    if 1 <= today.day <= 10 and seen.get("rev_month") != f"{today.year}-{today.month}":
+        seen["rev_month"] = f"{today.year}-{today.month}"
+        lines.append(f"🗓️ 本月 10 日前公布上月營收，公布後會列在這裡")
+    return {"lines": lines, "alerts": alerts, "seen": seen}
+
+
 # ---------------------------------------------------------------- 觀察清單
 
 def check_watchlist(cfg: dict, market: pd.DataFrame) -> list[str]:
@@ -776,13 +868,20 @@ def scan_dip(cfg: dict, market: pd.DataFrame, held: set[str]) -> dict | None:
 # ---------------------------------------------------------------- 訊息
 
 def build_message(trade_date: date, port: dict, watch: list[str], scan: dict | None,
-                  dip: dict | None = None, stops: dict | None = None, alloc: dict | None = None) -> str:
+                  dip: dict | None = None, stops: dict | None = None, alloc: dict | None = None,
+                  disc: dict | None = None) -> str:
     out = [f"📊 盤後日報 {trade_date.isoformat()}", ""]
 
     out.append("【需要處理】")
-    todo = port["alerts"] + (stops["alerts"] if stops else []) + (alloc["alerts"] if alloc else []) + watch
+    todo = port["alerts"] + (stops["alerts"] if stops else []) + (alloc["alerts"] if alloc else []) + watch \
+        + (disc["alerts"] if disc else [])
     out += todo if todo else ["今天沒有觸發任何規則"]
     out.append("")
+
+    if disc and disc["lines"]:
+        out.append("【營收與財報】")
+        out += disc["lines"]
+        out.append("")
 
     out.append("【組合狀況】")
     out += port["summary"]
@@ -947,16 +1046,22 @@ def run() -> None:
         WARNINGS.append(f"配置檢查失敗：{e}")
         alloc = None
     watch = check_watchlist(cfg, market)
+    try:
+        disc = check_disclosures(cfg, state, datetime.now(TZ).date())
+    except Exception as e:  # noqa: BLE001
+        WARNINGS.append(f"營收與財報檢查失敗：{e}")
+        disc = None
     scan = scan_market(cfg, market, port["held"]) if (cfg.get("scan") or {}).get("enabled", True) else None
     dip = scan_dip(cfg, market, port["held"])
 
-    text = build_message(trade_date, port, watch, scan, dip, stops, alloc)
+    text = build_message(trade_date, port, watch, scan, dip, stops, alloc, disc)
     print(text)
 
     REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     REPORT_PATH.write_text(text + "\n", encoding="utf-8")
     send_telegram(text)
     port["state"]["last_sent"] = trade_date.isoformat()
+    port["state"]["disclosures"] = disc["seen"] if disc else (state.get("disclosures") or {})
     save_state(port["state"])
 
 
