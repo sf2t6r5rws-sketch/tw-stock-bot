@@ -356,6 +356,19 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
             "plan_cost": plan_cost, "group": h.get("group"), "us": is_us,
         })
 
+    # 美元現金（防禦）：以當日美元兌台幣匯率換算市值
+    usd = cfg.get("usd_cash") or {}
+    usd_amt = float(usd.get("amount", 0) or 0)
+    if usd_amt > 0:
+        rate_in = float(usd.get("rate", 0) or 0)
+        fx_now = us_quote("TWD=X") or rate_in or 32.0
+        items.append({
+            "code": "USD", "name": usd.get("name") or "美元現金", "shares": usd_amt, "cost": rate_in,
+            "type": "defense", "price": fx_now, "mv": usd_amt * fx_now, "cost_total": usd_amt * rate_in,
+            "stop_loss": None, "target": None, "plan_cost": rate_in, "group": "usd", "us": False,
+            "fx_cash": True,
+        })
+
     total = sum(i["mv"] for i in items) + cash
     core_mv = sum(i["mv"] for i in items if i["type"] == "core")
     defense_mv = sum(i["mv"] for i in items if i["type"] == "defense")
@@ -371,6 +384,9 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
         unit = " 美元" if i["us"] else ""
         if i["shares"] <= 0:
             lines.append(f"{i['code']} {i['name']}（{tag}）尚未買進")
+            continue
+        if i.get("fx_cash"):
+            lines.append(f"{i['name']}（{tag}）USD {i['shares']:,.2f}，匯率 {i['price']:.3f}（換入 {i['cost']:.3f}），匯差 {pct(gain)}，佔 {weight:.1f}%")
             continue
         lines.append(f"{i['code']} {i['name']}（{tag}）收 {num(i['price'])}{unit}，損益 {pct(gain)}，佔 {weight:.1f}%")
         if i["stop_loss"] is not None and i["price"] <= float(i["stop_loss"]):
@@ -488,7 +504,7 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
 # ---------------------------------------------------------------- 核心配置（計畫書第二章）
 
 GROUP_NAMES = {"tw_large": "台股大盤", "us_large": "美股大盤", "financial": "金融",
-               "bond": "短天期美債", "cash": "現金", "active": "主動"}
+               "bond": "短天期美債", "usd": "美元現金", "cash": "台幣現金", "active": "主動"}
 
 
 def check_allocation(cfg: dict, port: dict, trade_date: date) -> dict:
@@ -509,7 +525,7 @@ def check_allocation(cfg: dict, port: dict, trade_date: date) -> dict:
     mv["cash"] = mv.get("cash", 0) + cash
 
     lines = []
-    core_groups = [g for g in targets if g not in ("bond", "cash", "active")]
+    core_groups = [g for g in targets if g not in ("bond", "usd", "cash", "active")]
     core_target = sum(float(targets[g]) for g in core_groups)
     core_now = sum(mv.get(g, 0) for g in core_groups)
     goal = total * core_target / 100
