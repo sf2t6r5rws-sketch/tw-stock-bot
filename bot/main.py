@@ -1018,21 +1018,25 @@ def run() -> None:
         print(msg + ("已通知。" if last_run else "稍後的排程會再試一次。"))
         return
 
-    if api_date is None or trade_date > max(d for d in (api_date, rwd_date) if d):
-        # 證交所資料還沒更新：持股與觀察清單的股價改用 Yahoo 當日收盤
-        codes = [str(h["code"]).strip() for h in (cfg.get("holdings") or [])
-                 if str(h.get("market", "")).upper() != "US"]
-        codes += [str(w.get("code", "")).strip() for w in (cfg.get("watchlist") or [])]
-        codes = [c for c in codes if c]
-        hist = get_history({c: (market.at[c, "market"] if c in market.index else "TW") for c in codes})
-        for c, h in hist.items():
-            if c in market.index and len(h) and pd.Timestamp(h.index[-1]).date() == trade_date:
-                market.at[c, "close"] = float(h["Close"].iloc[-1])
-        WARNINGS.append(f"證交所開放資料尚未更新到今天：股價改用 Yahoo 當日收盤；本益比、殖利率與初選成交量為 {api_date} 的資料")
-    else:
-        pe_dates = market["pe_date"].dropna()
-        if len(pe_dates) and max(pe_dates) != trade_date:
-            WARNINGS.append(f"本益比資料日期為 {max(pe_dates)}，還沒更新到今天")
+    # 持股與觀察清單的收盤價一律用 Yahoo 該交易日的日 K 確認：
+    # 證交所開放資料的「日期」欄位可能比實際股價晚一天（2026-12 發現日報股價落後一天）
+    codes = [str(h["code"]).strip() for h in (cfg.get("holdings") or [])
+             if str(h.get("market", "")).upper() != "US"]
+    codes += [str(w.get("code", "")).strip() for w in (cfg.get("watchlist") or [])]
+    codes = [c for c in codes if c]
+    hist = get_history({c: (market.at[c, "market"] if c in market.index else "TW") for c in codes})
+    stale = []
+    for c in codes:
+        h = hist.get(c)
+        if c not in market.index:
+            continue
+        if h is not None and len(h) and pd.Timestamp(h.index[-1]).date() == trade_date:
+            market.at[c, "close"] = float(h["Close"].iloc[-1])
+        else:
+            last = pd.Timestamp(h.index[-1]).date() if h is not None and len(h) else api_date
+            stale.append(f"{c}（{last}）")
+    if stale:
+        WARNINGS.append(f"以下持股找不到 {trade_date} 的收盤價，暫用較早的價格：" + "、".join(stale))
 
     port = check_portfolio(cfg, market, trade_date, state)
     try:
