@@ -375,8 +375,6 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
         lines.append(f"{i['code']} {i['name']}（{tag}）收 {num(i['price'])}{unit}，損益 {pct(gain)}，佔 {weight:.1f}%")
         if i["stop_loss"] is not None and i["price"] <= float(i["stop_loss"]):
             alerts.append(f"🚨 {i['code']} {i['name']} 收 {num(i['price'])}，已跌破停損價 {num(float(i['stop_loss']))}")
-        if i["target"] is not None and i["price"] >= float(i["target"]):
-            alerts.append(f"🎯 {i['code']} {i['name']} 收 {num(i['price'])}，已達目標價 {num(float(i['target']))}，依原計畫檢查是否出場")
         if i["type"] == "active" and weight > single_max:
             alerts.append(f"⚠️ {i['code']} {i['name']} 佔總資產 {weight:.1f}%，超過單一個股上限 {single_max:.0f}%")
 
@@ -444,6 +442,20 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
         alerts.append(f"🔴 回撤再擴大到 {dd:.1f}%，請重新執行風險檢查")
         alert_state = {"level": level, "dd": dd}
 
+    # 目標價＝重新審核點：第一次到達時提醒一次；跌回目標價以下後重置
+    target_hit = dict(s.get("target_hit") or {})
+    for i in items:
+        if i["target"] is None or i["shares"] <= 0:
+            target_hit.pop(i["code"], None)
+            continue
+        t = float(i["target"])
+        if i["price"] >= t:
+            if target_hit.get(i["code"]) != t:
+                alerts.append(f"🎯 {i['code']} {i['name']} 收 {num(i['price'])}，已到審核點 {num(t)}：拆解上漲原因（本業預期 vs 倍數）、判斷是否合理，再決定賣一部分、全部或續抱，並寫審核紀錄")
+                target_hit[i["code"]] = t
+        else:
+            target_hit.pop(i["code"], None)
+
     new_state = {
         "units": units,
         "peak_nav": peak,
@@ -451,6 +463,7 @@ def check_portfolio(cfg: dict, market: pd.DataFrame, trade_date: date, state: di
         "alert": alert_state,
         "last_date": key,
         "base": snapshot_before,
+        "target_hit": target_hit,
     }
 
     append_nav_history({
