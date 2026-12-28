@@ -1027,6 +1027,17 @@ def run() -> None:
     DATA_CUTOFF = None if market_done else today - timedelta(days=1)
 
     state = load_state()
+    closed = {str(x)[:10] for x in (cfg.get("market_holidays") or [])}
+    if not force and market_done and today.isoformat() in closed:
+        if state.get("holiday_notice") != today.isoformat():
+            nxt = today + timedelta(days=1)
+            while nxt.weekday() > 4 or nxt.isoformat() in closed:
+                nxt += timedelta(days=1)
+            send_telegram(f"🏖️ 今天（{today.month}/{today.day}）台股休市，沒有日報。\n下一個交易日：{nxt.month}/{nxt.day}（{'一二三四五'[nxt.weekday()]}）")
+            state["holiday_notice"] = today.isoformat()
+            save_state(state)
+        print(f"{today} 休市，不產生日報。")
+        return
     if not force and market_done and state.get("last_sent") == today.isoformat():
         print(f"今天（{today}）的日報已經送過，不重複發送。")
         return
