@@ -553,7 +553,30 @@ def check_allocation(cfg: dict, port: dict, trade_date: date) -> dict:
 
 # ---------------------------------------------------------------- 停損檢查（計畫書第五章四步驟）
 
-def check_stops(cfg: dict, port: dict, market: pd.DataFrame, trade_date: date | None = None) -> dict:
+def is_last_trading_day(cfg: dict, d: date, check_day: int = 4) -> bool:
+    """d 是不是該週最後一個檢查日：從 d 的隔天到 check_day（預設週五）全部休市就算"""
+    if d.weekday() > check_day:
+        return False
+    closed = {str(x)[:10] for x in (cfg.get("market_holidays") or [])}
+    rest = [d + timedelta(days=n) for n in range(1, check_day - d.weekday() + 1)]
+    return all(x.isoformat() in closed for x in rest)
+
+
+def weekly_check_due(cfg: dict, state: dict, trade_date: date) -> bool:
+    """每週停損檢查：該週最後一個交易日做；上週漏做（臨時休市、程式沒跑）就在下一個交易日補做"""
+    day = int((cfg.get("rules") or {}).get("trail_check_weekday", 4))
+    if is_last_trading_day(cfg, trade_date, day):
+        return True
+    done, last = state.get("trail_checked"), state.get("last_sent")
+    if not done or not last:
+        return False
+    last_d = date.fromisoformat(str(last)[:10])
+    return last_d.isocalendar()[:2] < trade_date.isocalendar()[:2] and \
+        date.fromisoformat(str(done)[:10]).isocalendar()[:2] < last_d.isocalendar()[:2]
+
+
+def check_stops(cfg: dict, port: dict, market: pd.DataFrame, trade_date: date | None = None,
+                weekly: bool = False) -> dict:
     """1. 停損虧損 ≤ 總資產 risk%  2. 停損距離 ≥ 日波動 × k  3. 停損在近期低點下方
     4. 1 與 2 衝突時減少股數，不把停損拉近"""
     rules = cfg.get("rules", {}) or {}
@@ -561,9 +584,7 @@ def check_stops(cfg: dict, port: dict, market: pd.DataFrame, trade_date: date | 
     k = float(rules.get("stop_vol_multiple", 2))
     buf = float(rules.get("stop_low_buffer_pct", 1)) / 100
     look = int(rules.get("stop_lookback_days", 20))
-    trail_day = int(rules.get("trail_check_weekday", 4))   # 0=週一 … 4=週五：每週檢查停損上移
     trail_min = float(rules.get("trail_min_raise_pct", 1)) / 100
-    weekly = trade_date is not None and trade_date.weekday() == trail_day
 
     actives = [i for i in port["items"] if i["type"] == "active"]
     if not actives:
@@ -1069,7 +1090,12 @@ def run() -> None:
 
     port = check_portfolio(cfg, market, trade_date, state)
     try:
-        stops = check_stops(cfg, port, market, trade_date)
+        weekly = weekly_check_due(cfg, state, trade_date)
+        stops = check_stops(cfg, port, market, trade_date, weekly)
+        if weekly:
+            port["state"]["trail_checked"] = trade_date.isoformat()
+        elif state.get("trail_checked"):
+            port["state"]["trail_checked"] = state["trail_checked"]
     except Exception as e:  # noqa: BLE001
         WARNINGS.append(f"停損檢查失敗：{e}")
         stops = None
