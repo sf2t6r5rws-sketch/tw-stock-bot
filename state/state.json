@@ -8,7 +8,7 @@
     "level": 0,
     "dd": 0.0
   },
-  "last_date": "2026-12-29",
+  "last_date": "2026-12-30",
   "base": {
     "units": 1062.31,
     "peak_nav": 102.0525,
@@ -19,10 +19,10 @@
       "level": 0,
       "dd": 0.0
     },
-    "last_date": "2026-12-28",
+    "last_date": "2026-12-29",
     "target_hit": {},
     "trail_checked": "2026-12-24",
-    "last_sent": "2026-12-28",
+    "last_sent": "2026-12-29",
     "disclosures": {
       "rev:2049": "11511",
       "rev:2330": "11511",
@@ -36,7 +36,7 @@
   },
   "target_hit": {},
   "trail_checked": "2026-12-24",
-  "last_sent": "2026-12-29",
+  "last_sent": "2026-12-30",
   "disclosures": {
     "rev:2049": "11511",
     "rev:2330": "11511",
